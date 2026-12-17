@@ -15,7 +15,7 @@ description: "A high-performance runtime with unified ES2023 across all 5 platfo
 ---
 
 
-# `flutter_qjs_next`: A High-Performance, Production-Ready QuickJS Runtime for Flutter
+# what is `flutter_qjs_next`
 
 *Unified ES2023 across all 5 platforms, zero-copy TypedArray bridging, multi-tenant soft resets, and native heap observability—built to move past abandoned bindings and FFI bottlenecks.*
 

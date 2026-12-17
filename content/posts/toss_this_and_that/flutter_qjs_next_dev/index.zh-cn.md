@@ -15,7 +15,7 @@ description: "flutter_qjs_next性能提升非常大，而且ES标准也是2026�
 ---
 
 
-# 告别停更与 FFI 瓶颈：用 `flutter_qjs_next` 为 Flutter 打造现代、高性能的 QuickJS 引擎底座
+# 更好更快的JS基座： flutter_qjs_next
 
 在 Flutter 项目中需要动态执行 JavaScript 时，开发者往往会陷入一个尴尬的选型困境：
 - **塞一个隐藏 WebView？** 内存动辄几十上百 MB，冷启动慢，还容易在后台被系统回收；
