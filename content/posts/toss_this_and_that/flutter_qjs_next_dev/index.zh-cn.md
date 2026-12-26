@@ -11,137 +11,271 @@ tags:
   - flutter
   - js
   - module
-description: "flutter_qjs_next性能提升非常大，而且ES标准也是2026年的，连续soak 24小时我看到了结果"
+description: "记录 flutter_qjs_next（v2.2.1）的实际使用感受、32-seed 基准与长时 soak 压测结果，以及和 flutter_js、flutter_qjs、dart_qjs 的横向取舍。"
 ---
 
+之前在 Flutter 项目里需要嵌一个轻量的 JavaScript 运行时，用来跑一些动态脚本和扩展逻辑。当时把社区里能用的方案都翻了一遍，发现各有各的别扭：
 
-# 更好更快的JS基座： flutter_qjs_next
+- 塞一个隐藏 WebView，内存和冷启动开销都太重，后台还容易被系统回收；
+- 用 `flutter_js`，Android 和桌面端是较老的 QuickJS，iOS/macOS 切到系统 JSC，两边引擎和语法表现不一致，也没有原生 ES Modules；
+- 用老牌的 `flutter_qjs`（以及社区的 `flutter_qjs_es2023` 分支），FFI 绑定的路子其实很对胃口，但停更多年，不仅新版 Apple/Windows 工具链容易踩编译坑，一旦跨语言传大数组或二进制 Buffer，性能就会直接掉进坑里。
 
-在 Flutter 项目中需要动态执行 JavaScript 时，开发者往往会陷入一个尴尬的选型困境：
-- **塞一个隐藏 WebView？** 内存动辄几十上百 MB，冷启动慢，还容易在后台被系统回收；
-- **用老牌 `flutter_js`？** Android 和桌面端打包的仍是 2021 年的老版 QuickJS [3.3.1]，iOS/macOS 却切换为系统 JSC，双引擎行为分裂、不支持 ES Modules，传参还要频繁拼字符串和 JSON；
-- **用经典的 `flutter_qjs`？** 架构理念虽好，但 pub.dev 版本已停更数年，面对现代 ES 语法、新版 Xcode/macOS 混编以及高频大数据跨语言传输时，早已力不从心。
-
-**`flutter_qjs_next`** 正是为了彻底解决这一生态断层而生。它基于 `flutter_qjs_es2023` 分支演进 [1.1.1]，并非简单的“换壳续命”，而是面向**真实生产环境与插件化架构**，在跨语言零拷贝传输、多租户引擎复用、原生内存观测以及全平台构建稳定性上完成深度重构的现代 Flutter QuickJS 绑定库。
-
----
-
-## 一、核心定位：专为“可控、高性能、全平台一致”而生
-
-`flutter_qjs_next` 坚持**薄封装、强可控、全平台统一引擎**的设计哲学：
-
-* **全平台统一 QuickJS 引擎**：完整覆盖 **Android、iOS、macOS、Windows、Linux** 五大平台，彻底消灭“iOS 跑 JSC 正常、Android 跑老版 QuickJS 报错”的跨端玄学差异，并跟进现代 ES2023 语法特性。
-* **深度双向互操作**：基于 `dart:ffi` 原生映射基础类型、集合、函数对象与 Promise/Future，支持通过 `JsModuleBundle` 加载 ES Modules，并内置后台 `IsolateQjs` 隔离能力，避免阻塞 Flutter UI 渲染。
-* **面向生产的工程配套**：不只是把 C 代码编译出来，项目同时提供详尽的**生产上线 Checklist、Benchmark 基准测试工具、Long-haul 长时压测方案、Promise 与事件循环机制文档**以及排错指南，让嵌入 JS 引擎从“能跑起来”迈向“敢上生产”。
+后来干脆基于 `flutter_qjs_es2023` 自己一路改了下来，也就是现在的 [`flutter_qjs_next`](https://github.com/NanCunChild/flutter_qjs_next)。折腾到最新的 **v2.2.1**，前前后后做过 API 重构、跨边界优化，也跑了不少微基准和长时 soak 压测。这篇文章尽量抛开“王婆卖瓜”的滤镜，按实际写业务和压测下来的体感，聊聊这几个版本到底改出了什么效果、踩过哪些坑，以及面对 `flutter_js`、`flutter_qjs`、`dart_qjs` 时应该怎么选。
 
 ---
 
-## 二、典型应用场景
+## 一、用下来的真实感受：从 1.x 到 2.2.1 变化在哪
 
-如果你正在构建以下类型的 Flutter 应用，`flutter_qjs_next` 会非常契合：
+如果只说写业务代码时的直接体感，和早期 1.x 版本相比，2.x（目前到 `v2.2.1`）最明显的区别其实是**克制和收敛**。
 
-1. **客户端插件化与动态扩展生态**
-   音乐播放器音源、漫画/阅读器书源、信息聚合适配器等场景，通常需要动态下发或由社区编写轻量 JS 插件。目前开源跨平台 Flutter 音乐播放器 **SoranoHako（空之箱）** 已直接选用 `flutter_qjs_next` 作为其 JavaScript 音源插件运行环境 [1.1.2]。
-2. **多租户/多任务沙箱运行时**
-   宿主需要高频切换、隔离并运行不同来源的适配脚本，同时严格收口网络与凭据能力（由 Dart 侧显式注入受控桥接函数，而非暴露默认直连网络栈），并要求严格控制内存上限与执行超时。
-3. **跨端复用规则逻辑与轻量算法**
-   表单动态校验规则、价格/风控表达式、解析脚本、签名与协议编解码等逻辑，希望用一套 JS 代码在移动端与桌面端保持 100% 一致的执行结果。
-4. **离线/弱网环境下的高频数据处理**
-   需要在端侧离线解析大段 JSON 响应或处理二进制 Buffer 数据，且对冷启动速度和包体积高度敏感。
+### 1. API 干净了不少，但代价是 2.0 断了旧兼容
 
----
+1.x 时期为了迁就从 `flutter_js` 或老 `flutter_qjs` 过来的习惯，包里留了十几个兼容入口、`JsEvalResult` 包装类、还有毫秒整数的 `timeout`。写久了自己都觉得绕。
 
-## 三、相比老 `flutter_qjs`：不只是跟进版本，而是架构级性能跃升
+到了 `2.0.0`，干脆做了一次彻底清理，把历史兼容层全砍掉了，只留下两个完全不重叠的公开入口：
 
-很多开发者认识 QuickJS 绑定都是从早年的 `flutter_qjs` 开始的。`flutter_qjs_next` 在保留清晰 API 心智的同时，针对老版本在真实生产压测中暴露出的性能与稳定性短板，做了四项关键突破：
+- `package:flutter_qjs_next/flutter_qjs_next.dart`（28 个核心符号，不暴露任何 `dart:ffi` 类型）；
+- `package:flutter_qjs_next/diagnostics.dart`（12 个诊断、原生堆统计和底层传输符号）。
 
-### 1. TypedArray 零拷贝与批量缓冲通道：JS ↔ Dart 传输提速最高达 2000 倍
-老版 `flutter_qjs` 在跨 FFI 边界传递数组或二进制数据时，往往存在大量细粒度往返调用与重复拷贝，一旦处理大块字节流或数组，FFI 边界开销就会成为明显瓶颈。
-`flutter_qjs_next` 引入了**批量缓冲区路径（Bulk Buffer Paths）与零拷贝 TypedArray 桥接快速通道**，在特定 JS 到 Dart 的大数据传输场景下，吞吐性能相比旧实现最高可提升约 **2000 倍**，让音视频元数据解析、加解密运算和二进制协议处理真正具备端侧实用性。
+调用方式也回归直觉：`createJsRuntime()` 创建实例，`js.eval(code)` 直接返回转换后的 Dart 值，JS 侧抛异常时 Dart 侧直接抛不可变的 `JsError`（带 `code`、`category`、`interruptReason`）。从 `2.0.0` 一路迭代到 `2.2.1`，这两套公共 API 保持了 100% 兼容，没再动过签名。当然，老项目从 1.x 升上来需要做一次迁移（仓库配了 `dart fix --apply` 规则和迁移文档）。
 
-### 2. `evaluateJson` 批量直通，大幅削减结构化数据桥接延迟
-插件系统里最频繁的操作，莫过于把大段结构化 JSON 数据在 JS 与 Dart 之间来回传递。`flutter_qjs_next` 针对批量 JSON 求值与桥接路径进行了专门优化（提供 `evaluateJson` 等高效通道），显著降低高频跨语言数据交换时的对象分配与 FFI 调用次数。
+### 2. 五端统一到 QuickJS `2026-06-04`，少了跨端玄学
 
-### 3. 多租户软重置（`softReset()`）：终结反复重启引擎的开销与 RSS 抖动
-在需要“每次执行后清理上下文、防止插件间全局变量污染”的场景下，老方案只能反复 `close()` 再重建整个引擎实例与 Isolate——不仅冷启动耗时高，还极易引发原生内存碎片与 RSS 持续攀升。
-`flutter_qjs_next` 引入了**多租户软重置机制（`softReset()` 配合 `EngineResetMode`）**：无需拆毁重造底层运行时，直接高效替换 `JSContext` 即可恢复干净的执行上下文。引擎复用效率大幅提升的同时，长期运行下的 Native RSS 曲线也明显更平稳。
+`flutter_qjs_next` 在 Android、iOS、macOS、Linux、Windows 五个原生平台跑的都是同一份内嵌 QuickJS（目前是 **`2026-06-04`** 版本，覆盖现代 ES2023+ 语法与近年的语言特性）。
 
-### 4. 原生堆可观测、主动整理与全平台构建修复
-* **原生内存可控**：新增 `readNativeHeapUsage()` 与 `trimNativeHeap()`，让业务层能够实时监控 QuickJS 原生堆占用并在空闲期主动触发内存整理，彻底告别“黑盒内存增长”。
-* **FFI 生命周期与引用泄漏治理**：深度梳理并修复了跨语言引用释放中的边界泄漏问题，提升长时压测（Long-haul）下的内存稳定性。
-* **macOS / iOS 构建打磨**：解决了新版 Apple 工具链下 Objective-C/C++ 混编与头文件冲突等老大难问题，全平台编译开箱顺畅。
+对我来说最省心的地方在于：不用再写一套脚本后提心吊胆地分别测 Android QuickJS 和 iOS JSC 的边角差异。顺带一提，之前 Windows 端因为历史原因单独留过一份旧源码拷贝，升级引擎时差点炸掉；1.5.2 之后统一合并回 `cxx/` 一套源码构建，顺手修掉了 MSVC 下有符号 enum 位域导致全局变量崩溃，以及默认 1 MiB JS 栈把 Windows 线程栈打爆的问题（现在 Windows 默认 C 栈限制收紧到了 256 KiB，其余平台保持 1 MiB）。
+
+### 3. Web APIs 和能力边界拆得比较清楚
+
+引擎默认只挂 `core` 模块（定时器、`queueMicrotask`、`console`、`performance`、`structuredClone`、`atob`/`btoa`、`crypto` 随机数，大概占 320 KiB 堆）；`URL`、Streams、`crypto.subtle` 这些标准库（约 1 MiB）以及 `fetch` 都是按需开。
+
+特别是 `fetch`，不显式传 `JsFetchOptions` 就完全不存在；开了也可以用 `allowUrl` 对首个 URL 和每一次重定向跳转做校验（在 `JsIsolateRuntime` 上同样生效）。这点在跑第三方插件或动态脚本时很实用——默认不给脚本直连网络的能力，需要什么就由 Dart 宿主显式注入。
+
+不过这里也得泼盆冷水：**Web API 模块拆分只是功能拆分，不是安全沙箱**。不装某个模块只能省内存、少暴露接口，真正限制不可信脚本还得靠 `callTimeout`、`memoryLimit`（默认每个运行时 64 MiB）以及 `JsIsolateRuntime` 的 `wallDeadline` / `executionBudget`。
 
 ---
 
-## 四、横向对比：`flutter_qjs_next` vs `flutter_js` vs `dart_qjs`
+## 二、性能提升：不喊口号，直接看 v2.2.1 的实测数据
 
-在当前的 Flutter JS 运行时生态中，`flutter_js` 和新兴的 `dart_qjs` 是最常被拿来对比的方案。三者的架构取舍非常鲜明：
+以前聊性能很容易只甩一句“提速上千倍”，但脱离测试条件和场景其实没太大参考价值。`flutter_qjs_next` 仓库里固定了一套 32 组随机种子的微基准测试（`BENCH_RUNS=32`），下面这组数据来自 `v2.2.1`（commit `795291b`）与原始 `flutter_qjs` 基线（commit `3261eb4`）在同一台机器上的对比。
 
-| 对比维度 | `flutter_qjs_next` | `flutter_js` | `dart_qjs` |
-| :--- | :--- | :--- | :--- |
-| **底层引擎** | 全平台统一 QuickJS（ES2023 演进分支）[1.1.1] | Android/桌面 2021 版 QuickJS + iOS/macOS JSC [3.3.1] | 全平台 `quickjs-ng` [3.2.1] |
-| **构建与集成方式** | 标准 Flutter FFI 插件体系，已深度适配五端构建 | 传统平台插件（预编译库/系统 JSC） | 依赖 Dart Native Assets + `native_toolchain_cmake` 现拉现编 [3.2.1] |
-| **大数据与 JSON 通道** | 零拷贝 TypedArray 快速路径 + `evaluateJson` 批处理 | 拼接代码字符串 + `sendMessage` JSON 通道 | 延续标准 FFI 类型映射 [3.2.1] |
-| **多租户上下文复用** | 原生支持 `softReset()` 轻量替换 `JSContext` | 需整实例 `dispose()` 重建 | 需整实例 `close()` 重建 [3.2.1] |
-| **原生内存治理** | `readNativeHeapUsage()` / `trimNativeHeap()` + 泄漏修复 | 黑盒封装，缺乏原生堆治理手段 | 支持基础 `memoryLimit` 与 Dart Finalizer 释放 [3.2.1] |
-| **ES Modules 支持** | 原生支持 + `JsModuleBundle` 模块打包加载 | 不支持，仅能全局作用域顺序求值 | 支持基础 `moduleHandler` [3.2.1] |
-| **宿主安全边界** | 极简薄封装，无侵入式网络库，能力由宿主显式注入 | 内置 `xhr`/`fetch` 等 polyfill，强绑定网络实现 | 内置基于 `dart:io` 的 `fetch` 实现 [3.2.1] |
+**先交代测试前提**：
 
-### 相比 `flutter_js` 的决定性优势
-* **彻底告别双引擎割裂与旧标准**：不再需要为“Android 上是 2021 年 QuickJS、iOS 上是系统 JSC”的语义差异提心吊胆 [3.3.1]，现代 JS 语法五端表现完全一致。
-* **真正的一等公民互操作**：不需要把 Dart 参数拼成 JS 代码字符串再去 `evaluate`，也不用把所有回调都塞进 `sendMessage` 通道里反复序列化，同时原生支持 ES Modules 与后台 Isolate 隔离。
-* **更干净的沙箱底座**：不往 JS 环境里硬塞默认网络请求库，非常适合需要由 Dart 宿主统一代理网络、注入脱敏凭据和做权限白名单的安全架构。
+- 机器：Intel Core Ultra 7 155H（22 逻辑核心，x86_64），Arch Linux；
+- 环境：Flutter `3.44.1` / Dart `3.12.1`，`flutter_tester`；
+- 口径：`flutter_qjs` 基线只跑了 Debug 原生 `.so`，所以横向倍数严格按 **Debug 对 Debug** 算；同时列出 `v2.2.1` 在 **Release（`-O3`）原生 `.so`** 下的表现，以及同期测得的裸 `native memcpy` 耗时作为内存带宽天花板参照。
+- **提醒**：这些都是单机微基准，适合看不同版本和路径之间的相对差距，不要直接拿来当线上 SLO。
 
-### 相比 `dart_qjs` 的工程化优势
-* **更稳妥的 Flutter 多端构建链路**：`dart_qjs` 采用较新的 Dart build hooks（Native Assets）路线，构建时依赖通过 `native_toolchain_cmake` 克隆 `quickjs-ng` 并调用 CMake 动态编译 [3.2.1]，在离线构建、复杂企业 CI 或移动端多架构打包环境中容易受到工具链版本与外部网络波动影响；而 `flutter_qjs_next` 基于成熟稳定的 Flutter FFI 插件工作流，且针对 macOS/iOS 混编踩坑做了专项修复，集成确定性更高。
-* **深水区性能优化与多租户能力**：`dart_qjs` 侧重于把经典 `flutter_qjs` API 迁移到纯 Dart Native Assets [3.2.1]；而 `flutter_qjs_next` 进一步深入到了生产级运行时痛点——**零拷贝 TypedArray、`evaluateJson` 批处理、`softReset()` 软重置、`readNativeHeapUsage()` / `trimNativeHeap()` 原生堆治理**，在高频调用、多插件隔离切换和长时驻留场景下优势显著。
+| 测试场景（单位：`us/op`，越小越好） | 原版 `flutter_qjs` `3261eb4` (Debug) | `v2.2.1` Debug (mean / med) | `v2.2.1` Release `-O3` (mean / med) | Debug 同口径提速 |
+| :--- | ---: | ---: | ---: | ---: |
+| `eval('1+1')`（命中编译缓存） | 4.1 | 0.7 / 0.6 | 0.2 / 0.2 | 5.9× |
+| `eval` 未缓存短表达式（每次编译+执行） | — | 4.0 / 3.8 | 1.1 / 1.0 | — |
+| 缓存函数调用 `invoke (a,b)=>a+b` | 2.4 | 0.3 / 0.2 | 0.2 / 0.1 | 8.0× |
+| 短字符串往返 `Dart → JS → Dart` | 3.2 | 0.5 / 0.4 | 0.3 / 0.2 | 6.4× |
+| 小 Map 往返 `Dart → JS → Dart` | 21.1 | 6.1 / 5.3 | 3.4 / 2.4 | 3.5× |
+| `eval` 大数组（直接转 Dart） | 3004.1 | 1301.2 / 1261.0 | 371.8 / 358.8 | 2.3× |
+| `eval` 大对象（直接转 Dart） | 5934.5 | 913.1 / 885.1 | 372.7 / 355.3 | 6.5× |
+| `Dart Float64List → JS`（10k 元素） | 1863.5 | 3.1 / 2.8 | 2.2 / 1.9 | 601× |
+| `Dart Uint8List → JS`（16 MiB） | 16102.4 | 817.9 / 747.5 | 948.1 / 934.0 | 19.7× |
+| `JS Uint8Array → Dart`（1 MiB） | 975550.7 | 145.0 / 116.6 | 132.6 / 104.5 | 6728× |
+| `JS` 新建 `Uint8Array → Dart`（16 MiB） | — † | 1092.3 / 1034.5 | 1158.0 / 1241.7 | 零拷贝移交 + 池化 |
+| 嵌套 `{data: Uint8Array} → Dart`（1 MiB） | — | 128.1 / 106.9 | 123.4 / 97.2 | 嵌套零拷贝移交 |
+| 同期裸 `native memcpy`（1 MiB / 16 MiB） | — | 28.1 / 755.5 | 31.9 / 889.8 | 带宽参考线 |
+
+> † 原版 `flutter_qjs` `3261eb4` 在 1 MiB JS→Dart 上单次就要将近 1 秒，16 MiB 的 32-seed 用例根本跑不完，因此基线里省略了该项。
+
+看懂这些数字背后的原因，比单纯看倍数更有意义：
+
+### 1. 二进制和 TypedArray 差距最夸张，本质是消除了逐元素 FFI 往返
+
+老版 `flutter_qjs` 慢到 1 MiB 要花接近 1 秒，不是 QuickJS 慢，而是旧桥接把 TypedArray 当普通 JS 对象逐元素跨 FFI 搬运。
+
+`v2.2.1` 这边把两个方向都做成了快路径：
+
+- **Dart → JS**：`<= 2 KiB` 直接内联塞进单次 FFI 调用帧；`2 KiB ~ 16 MiB` 复用有界的原生缓冲池，减少反复 `malloc`/`mmap` 和缺页中断。16 MiB `Uint8List → JS` 的吞吐已经做到同期裸 `native memcpy` 的 90%~94%。
+- **JS → Dart**：对于 `>= 16 KiB` 且由当前表达式独占（非共享、非 resizable、未被外部保留引用）的 `TypedArray` / `ArrayBuffer`——无论是顶层返回值还是嵌套在 `{ data: new Uint8Array(...) }` 里——直接把底层内存块所有权**零拷贝移交**给 Dart GC（0 字节拷贝），原 JS Buffer 同步 detach 保证语义隔离；如果是被 JS 保留引用的缓冲区，则走统一的两级原生外部缓冲池做批量 `memcpy`（`2.2.1` 还把 `free()`/`munmap` 挪到了锁外并加上 LRU 淘汰，同时把 QuickJS 自身大块分配与移交后的 `QJS_STEAL_LIBC` 块收进同一个有界池里回收，16 MiB 分配并回传的均值从 `2.2.0` 的 `1401 us` 降到了 `1158 us`）。
+
+### 2. 一个挺反直觉的变化：同线程上直接 `eval()` 已经比 `evalJson()` 更快
+
+早期用过 1.x 的人（包括我自己）往往有个惯性：要拿大对象、大数组就用 `evalJson()`，觉得走一次 `JSON.stringify` + `jsonDecode` 肯定比 FFI 逐层转换快。
+
+但从 `2.1.0` 引入迭代式单次 FFI 二进制线缆编解码（`qjs_encode_wire`，支持 Latin-1/UTF-16 直接读取和延迟释放 `DartObject`）之后，情况反过来了。在 `v2.2.1` Release `.so` 下：
+
+- 大数组：直接 `eval()` **371.8 us** vs `evalJson()` **1001.0 us**（`eval` 快约 **2.7×**）；
+- 大对象：直接 `eval()` **372.7 us** vs `evalJson()` **635.4 us**（`eval` 快约 **1.7×**）。
+
+所以现在经验法则要改一下：
+
+- 在 **`QuickJsRuntime`**（同线程）上，大对象、大数组直接用 `eval()` 就好；
+- `evalJson()` / `evalJsonBatch()` 现在的价值主要在 **`JsIsolateRuntime`** 上——把结果在 worker 里序列化成单条 JSON 字符串再跨 Isolate 传输，避免 Dart Isolate 间递归拷贝复杂对象图，或者一次打包求值多个小表达式。
+
+### 3. v2.2.0 / v2.2.1 补上的最后几块高频短板
+
+跨边界大块数据打通之后，实际业务里真正磨人的其实是高频小回调、Promise 队列和 JS 热循环。最近两个版本基本都在抠这些地方（以下为同机 Release `-O3` 控制变量 A/B，取 7 次中位数）：
+
+- **JS → Dart 宿主回调融合封送（2.2.1）**：把基础类型、字符串、对象参数预分类，普通对象直接在 C 侧走线缆编码，基础返回值用 `HostRet` 跳过每次 `new JSValue` 堆分配。对比 `2.2.0`，2 个 int 参数调用 ×1000 从 `465.85` 降到 `198.88 us`（**2.34×**，单次中位数约 `0.21 us`），传对象 ×200 提速 **1.94×**，字符串回显 ×500 提速 **1.97×**。
+- **批量微任务与 `dispatch()` 唤醒合并（2.2.1）**：`executePendingJobs()` 改成单次 FFI 批量排空（1000 个 Promise job 在 Release 下中位数 `459.9 us`）；开启 `dispatch()` 事件循环后对唤醒消息做合并，活跃 `dispatch()` 下小 `eval` 快了 **4.79×**（`0.91 → 0.19 us`），连续 2 万次 `eval` 后的排空耗时从 `49 ms` 掉到 `0.14 ms`。
+- **原生 `TextEncoder`/`TextDecoder` SWAR 加速（2.2.1）**：4 KiB 纯 ASCII 编解码在 Release 下分别是 `0.5 us` / `0.9 us`（约 `8.5 / 4.4 GiB/s`）。
+- **QuickJS VM 快路径（2.2.0+）**：在独立头文件 `cxx/quickjs/qjs_opt_vm.h` 里做了一层可开关的 Tier 1 + Tier 2 VM 优化（内联 TypedArray 访问、16 槽编译缓存 + 4-lane 64 位哈希、常见内置方法/字典自增直达路径，不改字节码和 GC 结构，方便跟进上游 QuickJS）。纯 C `-O3` 实测热循环能再提 **1.14× ~ 1.46×**。
 
 ---
 
-## 五、快速上手
+## 三、长时 Soak 压测的教训：微基准好看，不代表跑一天不炸
 
-在 `pubspec.yaml` 中引入依赖即可开始使用：
+做嵌入式引擎最怕的不是单次调用慢两微秒，而是开着池子连跑几个小时、一天之后进程 RSS 莫名其妙涨到 OOM。
+
+在跑多轮高并发长时 soak（32 并发 worker、32 实例池）的过程中，进程 RSS 确实出现过线性上涨。一开始看 QuickJS 自己的 `mallocSize` 一动不动、原生桥接 `allocCalls == freeCalls`，我还以为是 glibc 内存碎片或者系统不还页。
+
+后来干脆把 `readNativeHeapUsage()`（Linux glibc 下读 `mallinfo2`）和 `trimNativeHeap()` 加进了 `diagnostics.dart`，把**进程 RSS、C 原生堆、QuickJS 堆**三条曲线放在一张图里对照，结果抓出两个完全意想不到的真相：
+
+1. **非网络负载的线性涨内存，竟然漏在 Dart 侧的 `ReceivePort` 里**
+   定位到早期 `jsCall` 每次进 JS 都会往运行时的事件循环 `ReceivePort` 发一条 `#call` 唤醒消息，但池化引擎根本没启动 `dispatch()` 去读它。结果这个没人听的端口把每条消息都攒成了 Dart 堆里的 `_DelayedData`——120 秒堆快照里就积了 41 万多条。
+   加上守卫（并在 2.0 改成 `ReceivePort` 惰性创建、2.2.1 又做了唤醒合并）之后，同样的 1 小时全混合负载压测（32 池 / 32 worker），预热 5 分钟后 RSS 就稳在 **203–211 MB** 的窄带里不再往上爬了（之前同样 1 小时能涨到 947 MB），还顺手把高频 `invoke` 的耗时压低了一大截。
+
+2. **`web_fetch` 压测里的 RSS 上涨，锅在 `dart:io` 的 `abort()`**
+   当 `nativeHeap` 曲线显示 C 堆稳在 40 MB 以内（实际在用仅 5 MB），而进程 RSS 已经冲到近 700 MB 时，就确定问题不在 QuickJS 也不在 C 分配器。逐个拆分操作做单点压测，最后把范围锁死在 `fetchAbort`；紧接着写了个**完全不含 QuickJS** 的纯 `dart:io` 对照测试：正常读完、取消订阅响应流，RSS 都稳在 200 MB 出头，但只要频繁调用 `HttpClientRequest.abort()`，3 万次请求就能把进程 RSS 拉到 1.2 GB。
+   这是目前对应 Dart SDK 下 `dart:io` 自身的行为，库里没法替它回收，所以我们只在文档里老老实实标明：**业务上能通过取消 `response.body` 结束的请求，尽量别高频触发 `AbortController.abort()`**。
+
+3. **关于池化重置策略的一个反常识结论**
+   不少人直觉上觉得“多租户每次用完 `hardReset()` 重建引擎，内存肯定更干净”。实际压测下来完全不是这么回事：`hardReset` 会让 `no_typed_array` 场景吞吐掉将近 19%，但最终进程 RSS 并没有更低。
+   现在的经验很明确：
+   - 单租户/同类任务直接热复用（`JsResetMode.none`）；
+   - 多租户需要隔离 `globalThis`、定时器和通道时，优先用 **`JsResetMode.soft`**（`softReset()` 只替换 `JSContext` 清干净上下文，保留底层 `JSRuntime`）；
+   - 只有在极端异常恢复时才用 `hardReset()`。
+
+---
+
+## 四、横向对比：`flutter_qjs_next`、`flutter_js`、`flutter_qjs`、`dart_qjs` 怎么选
+
+目前 Flutter / Dart 生态里做内嵌 JS，绕不开这四个名字。平心而论，它们各自解决的问题和历史包袱不同，没有谁能通吃所有场景：
+
+| 对比项 | `flutter_qjs_next` (`v2.2.1`) | `flutter_js` (`0.8.x`) | 原版 `flutter_qjs` | `dart_qjs` (`1.x`) |
+| :--- | :--- | :--- | :--- | :--- |
+| **底层引擎** | 五端统一 QuickJS (`2026-06-04`) | Android/桌面 QuickJS + iOS/macOS 系统 JSC | 旧版 QuickJS（分支停更较久） | 统一 `quickjs-ng` |
+| **构建方式** | 标准 Flutter FFI 插件（iOS/macOS 主推 SwiftPM，保留 CocoaPods） | 传统 Flutter 插件（预编译库 / 系统 JSC） | 传统 Flutter 插件 | Dart Native Assets + `native_toolchain_cmake` 构建期拉取编译 |
+| **纯 Dart (非 Flutter)** | 不适合（依赖 Flutter 插件与测试加载链路） | 依赖 Flutter 插件 | 依赖 Flutter 插件 | **支持**（Native Assets 原生优势） |
+| **跨边界数据与大 Buffer** | 单次 FFI 二进制线缆编解码 + 顶层/嵌套 TypedArray 零拷贝移交 + 缓冲池 | 以字符串求值和 `sendMessage` JSON 通道为主 | 早期 FFI 逐元素映射，大块传输瓶颈大 | 延续经典 `flutter_qjs` FFI 映射 |
+| **ES Modules** | 支持，提供 `JsModuleBundle` 预编译字节码打包 | 不支持 | 基础 `moduleHandler` | 基础 `moduleHandler` |
+| **Web APIs / 网络** | 按需模块，`fetch` 默认关闭且支持 `allowUrl` 策略，无 XHR | 内置 XHR / `fetch` polyfill | 无内置 Web APIs | 内置基于 `dart:io` 的 `fetch` |
+| **多租户与资源管控** | `JsRuntimePool` + `softReset()`、`callTimeout` / `wallDeadline` / `executionBudget`、`getResourceUsage()` | 整实例 `dispose()` 重建 | 整实例 `close()` 重建 | 整实例 `close()` 重建，基础 `memoryLimit` |
+
+如果让我按项目需求客观推荐：
+
+- **什么时候选 `flutter_js` 更省事？**
+  如果你的需求只是偶尔跑几段简单脚本、已有依赖 XHR 的老代码，或者特别在意 iOS 包体积（利用系统自带 JSC 不额外打一份引擎进包），`flutter_js`（目前 0.8.x 也在维护 16 KB 页对齐等适配）依然够用、上手门槛低。缺点是双引擎差异会在复杂脚本上逐渐暴露，且没有原生 ES Modules。
+- **什么时候选 `dart_qjs` 更合适？**
+  如果你写的是**纯 Dart CLI / 服务端工具**，或者希望彻底摆脱传统 Flutter 插件各平台胶水目录、拥抱 Dart Native Assets + `quickjs-ng` 生态，`dart_qjs` 的架构方向非常现代。需要评估的代价是：它在构建期依赖本机 Git + CMake 现拉现编，在离线环境或受限企业 CI 里需要提前处理工具链与源码缓存；另外它目前更偏经典 API 移植，没有做多租户软重置、零拷贝 TypedArray 和融合宿主回调这类深水区优化。
+- **什么时候选 `flutter_qjs_next`？**
+  当你在做 **Flutter 五端原生应用**，并且 JS 不只是“偶尔算个公式”，而是承载插件生态、动态协议解析、频繁 JS↔Dart 双向回调、大块 TypedArray / 结构化数据交换，或者需要多租户上下文隔离与较细粒度的超时/预算/内存观测时，这一套优化的收益才会真正体现出来。
+
+### 顺便把 `flutter_qjs_next` 自己的局限摊开说
+
+为了避免读者踩完坑来骂我，这几点局限必须提前写清楚：
+
+1. **不支持 Flutter Web**：底层是 `dart:ffi` 原生动态库，Web 端跑不了。
+2. **SDK 版本门槛不低**：`v2.2.1` 要求 `Dart ^3.10.0`、`Flutter >= 3.44.0`（主要为了对齐 Apple SwiftPM 主路线；老版本 Flutter 项目暂时接不进来）。
+3. **不要用裸 `dart run` 执行**：新版 Dart 编译器在独立编译某些 `Pointer.fromFunction` FFI 回调模式时会直接崩溃，本地跑脚本或测试统一走 `flutter test` / `flutter run`。
+4. **QuickJS 依然是纯解释器，没有 JIT**：哪怕 `2.2.x` 加了 Tier 1/2 VM 快路径，如果你要在端侧跑重度纯 JS 数值计算，算力还是比不过带 JIT 的 V8/JSC。它的强项是冷启动极快、体积和内存占用极小、跨 FFI 边界几乎不拖后腿。
+5. **进程级诊断有平台差异**：`JsResourceUsage` / `JsMemoryUsage` 五端都有，但 `diagnostics.dart` 里的 `readNativeHeapUsage()` 目前只在 glibc ≥ 2.33（桌面 Linux）上返回非零统计，`trimNativeHeap()` 也主要在 Linux 和 Android API 28+ 生效。
+6. **不是操作系统级安全沙箱**：`memoryLimit` 只管单个 QuickJS 运行时堆，管不住 Dart 堆或进程总 RSS；如果面对的是强对抗的恶意脚本，进程内引擎是不够的，还是得上独立子进程或 OS 隔离策略。
+
+---
+
+## 五、v2.2.1 快速上手示例
+
+在 `pubspec.yaml` 中添加最新版本依赖（或者直接 `flutter pub add flutter_qjs_next`）：
 
 ```yaml
 dependencies:
-  flutter_qjs_next: ^1.6.0
+  flutter_qjs_next: ^2.2.1
 ```
 
-在后台 Isolate 中运行脚本、利用 `evaluateJson` 高效交换结构化数据，并在任务切换时通过 `softReset()` 复用运行时、按需观测和整理原生堆内存，整个链路清晰直接：
+### 1. 同线程引擎与多租户引擎池
+
+同线程场景下，`QuickJsRuntime` 的 `eval()` 已经走了单次 FFI 二进制线缆编解码，直接传取结构化数据或 `Uint8List` 就够快；多租户轮流执行时配合 `JsRuntimePool` 和 `JsResetMode.soft` 即可：
 
 ```dart
+import 'package:flutter_qjs_next/diagnostics.dart';
 import 'package:flutter_qjs_next/flutter_qjs_next.dart';
 
-Future<void> runPluginTask() async {
-  // 1. 创建后台 Isolate 引擎，设置内存与执行安全边界
-  final engine = IsolateQjs(
-    memoryLimit: 32 * 1024 * 1024, // 32 MB 内存上限
-    stackSize: 1024 * 1024,        // 1 MB 栈上限
-    timeout: 3000,                 // 3 秒超时保护
+Future<void> runWithPool() async {
+  final pool = JsRuntimePool(
+    maxSize: 4,
+    config: const JsRuntimePoolConfig(
+      callTimeout: Duration(seconds: 3), // 单次调用挂钟超时
+      memoryLimit: 32 * 1024 * 1024,     // 单个 QuickJS 堆上限 32 MiB（默认 64 MiB）
+      resetMode: JsResetMode.soft,       // 归还时仅替换 JSContext，不重建整个引擎
+    ),
   );
 
   try {
-    // 2. 使用批量 JSON 快速通道执行并直接获取结构化结果
-    final data = await engine.evaluateJson('''
-      const items = [1, 2, 3, 4].map(x => x * 10);
-      JSON.stringify({ ok: true, items });
-    ''');
-    print(data);
+    final result = await pool.withRuntime((js) {
+      // 2.1.0+ 起，同线程上大对象/大数组直接 eval() 通常比 evalJson() 更快
+      return js.eval('''
+        const items = [1, 2, 3, 4].map(x => x * 10);
+        ({ ok: true, items });
+      ''');
+    });
+    print(result); // {ok: true, items: [10, 20, 30, 40]}
 
-    // 3. 切换插件或任务时，通过软重置替换 JSContext，避免重建 Isolate 与 RSS 抖动
-    await engine.softReset(mode: EngineResetMode.context);
-
-    // 4. 观测并在空闲时主动整理原生堆内存
-    final heapStats = await engine.readNativeHeapUsage();
-    await engine.trimNativeHeap();
+    // 需要排查进程 C 堆水位时，通过 diagnostics.dart 入口按需观测与整理
+    final nativeHeap = readNativeHeapUsage();
+    if (nativeHeap.isSupported) {
+      print('C heap inUse=${nativeHeap.inUseBytes}, arena=${nativeHeap.arenaBytes}');
+      trimNativeHeap();
+    }
   } finally {
-    await engine.close();
+    pool.dispose();
   }
 }
 ```
 
-*(注：具体枚举名与可选参数请以当前版本仓库文档与 API 注释为准。)*
+### 2. 后台 Isolate 隔离执行（不卡 UI 线程）
+
+如果有耗时超过几毫秒的解析任务，或者需要跨 `await` 的整段超时与累计 CPU 预算控制，直接放进 `JsIsolateRuntime`：
+
+```dart
+import 'package:flutter_qjs_next/flutter_qjs_next.dart';
+
+Future<void> runInBackgroundIsolate() async {
+  final worker = JsIsolateRuntime(
+    callTimeout: const Duration(seconds: 2),            // 单次引擎调用超时
+    wallDeadline: const Duration(seconds: 5),           // 整次运行挂钟截止时间
+    executionBudget: const Duration(milliseconds: 500), // 跨 await 累计 JS 执行预算
+    memoryLimit: 32 * 1024 * 1024,
+    // 按需开启标准 Web APIs 与受控 fetch，默认网络是关闭的
+    webApis: JsWebApis.standard(
+      fetch: JsFetchOptions(allowUrl: (url) => url.host == 'api.example.com'),
+    ),
+    hostFunctions: {
+      'sign': (String input) => 'sig_$input',
+    },
+  );
+
+  try {
+    // 跨 Isolate 注册的 hostFunctions 在 JS 侧返回 Promise，worker.eval 会等待其完成
+    final signed = await worker.eval('sign("payload")');
+    print(signed);
+
+    // 跨 Isolate 传大段纯 JSON 数据时，evalJson() 只跨边界传一条字符串，开销更低
+    final payload = await worker.evalJson('({ ok: true, count: 42 })');
+    print(payload);
+
+    // O(1) 非阻塞读取当前容器的内存与线程 CPU 统计（即使 worker 正在忙也能读）
+    final usage = worker.getResourceUsage();
+    print('qjs malloc=${usage?.mallocBytes}, cpu=${usage?.cpuTime}');
+  } on JsError catch (e) {
+    print('JS error (${e.code}, ${e.interruptReason}): ${e.message}');
+  } finally {
+    await worker.dispose(grace: const Duration(seconds: 1));
+  }
+}
+```
 
 ---
 
-如果你正在为 Flutter 应用寻找一个**全平台行为一致、零拷贝高性能、支持多租户软重置且原生内存可观测**的嵌入式 JavaScript 引擎，不妨亲自试试 **`flutter_qjs_next`**。欢迎前往 GitHub 仓库 `NanCunChild/flutter_qjs_next` [1.1.1] 查看完整的生产级 Checklist、压测脚本与 Wiki 文档，也欢迎点个 Star 或提交 Issue 一起完善这套面向未来的 Flutter QuickJS 运行时底座。
+## 小结
+
+从最初只是想解决老包跨 FFI 搬大数组太慢的问题，一路写到 `v2.2.1`，最大的体会反而是：**性能跑分只是半场，另一半全在生命周期、边界异常、跨平台构建和长时压测里**。把 `ReceivePort` 泄漏、MSVC 位域和栈溢出、锁内 `munmap`、`eval()` 与 `evalJson()` 的实际开销对比这些细节一个个抠出来之后，整个包才算真正达到我自己敢放心放进主项目里长期跑的状态。
+
+源码、完整的 32-seed 基准日志、soak 压测分析以及生产检查清单都放在 GitHub 仓库 [NanCunChild/flutter_qjs_next](https://github.com/NanCunChild/flutter_qjs_next) 里，如果刚好也在给 Flutter 选嵌入式 JS 方案，可以按自己的平台约束和负载形态对照着评估。
